@@ -1,0 +1,13 @@
+[package]
+name = "snail-timing"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Portable timing and scheduling contracts for SnailXR."
+readme = "README.md"
+
+[dependencies]
+snail-core = { path = "../snail-core" }
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "openvr-abi-lab"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Real C++ / libopenvr_api / headless Vulkan ABI & DMA-BUF VA-API end-to-end verification for snail-vrclient."
+
+[dependencies]
+snail-core = { path = "../../crates/snail-core" }
+snail-gpu = { path = "../../crates/snail-gpu" }
+snail-local-ipc = { path = "../../crates/snail-local-ipc" }
+snail-vrclient = { path = "../../crates/snail-vrclient" }
+
+[lints]
+workspace = true

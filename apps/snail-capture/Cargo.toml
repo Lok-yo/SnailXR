@@ -1,0 +1,16 @@
+[package]
+name = "snail-capture"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Privileged desktop capture helper for SnailXR: KMS scanout buffers as DMA-BUFs (UX-10, ADR-0010)."
+readme = "README.md"
+
+[dependencies]
+libc = "0.2"
+snail-local-ipc = { path = "../../crates/snail-local-ipc" }
+
+[lints.rust]
+# DRM ioctls and prctl are raw syscalls. They live in `drm.rs` and `main.rs`,
+# and every unsafe block documents its invariant.
+unsafe_code = "allow"

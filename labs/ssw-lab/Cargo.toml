@@ -1,0 +1,13 @@
+[package]
+name = "ssw-lab"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Offline SnailXR SSW lab: drop frames, synthesize them and score against the real ones."
+readme = "README.md"
+
+[dependencies]
+snail-ssw = { path = "../../crates/snail-ssw" }
+
+[lints]
+workspace = true

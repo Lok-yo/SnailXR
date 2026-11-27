@@ -1,0 +1,23 @@
+[package]
+name = "headset-sim"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+snail-codec = { path = "../../crates/snail-codec" }
+snail-core = { path = "../../crates/snail-core" }
+snail-protocol = { path = "../../crates/snail-protocol" }
+snail-ssw = { path = "../../crates/snail-ssw" }
+snail-timing = { path = "../../crates/snail-timing" }
+snail-transport = { path = "../../crates/snail-transport" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+snail-local-ipc = { path = "../../crates/snail-local-ipc" }
+
+[dev-dependencies]
+snail-runtime = { path = "../../crates/snail-runtime" }
+snail-server = { path = "../../apps/snail-server" }
+
+[lints]
+workspace = true

@@ -1,0 +1,392 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Zero-copy dynamic crop, adaptive spatial sampling (Bilinear / Lanczos-2 / CAS / SGSR),
+// compositor overlays, skybox override, fade/grid compositing, and BT.709 SBS NV12 compute shader.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D tex_left;
+layout(set = 0, binding = 1) uniform sampler2D tex_right;
+layout(set = 0, binding = 2, r8) uniform writeonly image2D out_y;
+layout(set = 0, binding = 3, rg8) uniform writeonly image2D out_uv;
+
+struct GpuOverlayQuad {
+    vec4 center;     // xyz world center, w = 1.0 if enabled
+    vec4 u_axis;     // xyz = right_dir / half_width, w = 1.0 if opaque (ignore texel.a)
+    vec4 v_axis;     // xyz = up_dir / half_height, w = 1.0 if desktop KMS cursor applies
+    vec4 normal;     // xyz = plane normal, w = 1.0 if linear OETF needed
+    vec4 color_rgba; // rgb tint, a multiplier
+    vec4 uv_bounds;  // [uMin, vMin, uMax, vMax]
+};
+
+layout(std140, set = 0, binding = 4) uniform CompositorUniforms {
+    vec4 scene_fade;     // rgb + alpha (foreground fade over scene/grid)
+    vec4 bg_fade;        // rgb + alpha (background fade over skybox/clear)
+    vec4 left_fov;       // [tan_l, tan_r, tan_u, tan_d]
+    vec4 right_fov;      // [tan_l, tan_r, tan_u, tan_d]
+    vec4 hmd_pos_ipd;    // [x, y, z, half_ipd]
+    vec4 hmd_quat;       // [x, y, z, w] unit quaternion
+    uvec4 mode_counts;   // [has_scene_eyes, skybox_count, overlay_count, skybox_linear_mask]
+    vec4 grid_params;    // [grid_alpha, 0, 0, 0]
+    GpuOverlayQuad overlays[4];
+} ubo;
+
+// Slots 0..5: skybox faces / equirectangular; slots 6..9: active visible overlays[0..3].
+layout(set = 0, binding = 5) uniform sampler2D extra_textures[10];
+
+layout(push_constant) uniform Params {
+    vec4 bounds_left;     // [uMin, vMin, uMax, vMax]
+    vec4 bounds_right;    // [uMin, vMin, uMax, vMax]
+    uvec2 stream_size;    // [stream_width (div by 4), stream_height (div by 2)]
+    uint left_linear;     // 1 if sampler returns linear values that need sRGB OETF
+    uint right_linear;    // 1 if sampler returns linear values that need sRGB OETF
+    uvec2 left_tex_size;  // [width, height] of registered left VkImage
+    uvec2 right_tex_size; // [width, height] of registered right VkImage
+    uint filter_mode;     // 0=bilinear, 1=bilinear+CAS, 2=lanczos2+CAS, 3=edge_adaptive+CAS, 4=SGSR 1
+    float sharpness;      // 0.0 .. 1.0 CAS sharpening strength (unused by SGSR)
+    vec4 cursor_rect;     // desktop mode / overlay: cursor [uMin, vMin, uMax, vMax] in source UV
+    uint cursor_enabled;  // 0 = disabled, 1..=10 = extra_textures[cursor_enabled - 1]
+    uint cursor_linear;   // 1 if the cursor sampler returns linear values
+} pc;
+
+const float PI = 3.14159265359;
+
+vec3 linear_to_srgb(vec3 c) {
+    vec3 cl = clamp(c, 0.0, 1.0);
+    vec3 lo = cl * 12.92;
+    vec3 hi = 1.055 * pow(cl, vec3(1.0 / 2.4)) - 0.055;
+    return mix(hi, lo, lessThanEqual(cl, vec3(0.0031308)));
+}
+
+vec3 to_srgb(vec3 c, uint need_oetf) {
+    return (need_oetf != 0u) ? linear_to_srgb(c) : clamp(c, 0.0, 1.0);
+}
+
+float lanczos2_weight(float x) {
+    float ax = abs(x);
+    if (ax < 1.0e-4) {
+        return 1.0;
+    }
+    if (ax >= 2.0) {
+        return 0.0;
+    }
+    float pix = PI * ax;
+    return (sin(pix) / pix) * (sin(pix * 0.5) / (pix * 0.5));
+}
+
+float luma_approx(vec3 c) {
+    return 0.5 * c.g + 0.25 * (c.r + c.b);
+}
+
+float bt709_y(vec3 srgb) {
+    float y = (16.0 / 255.0) + (219.0 / 255.0) * dot(srgb, vec3(0.2126, 0.7152, 0.0722));
+    return clamp(y, 16.0 / 255.0, 235.0 / 255.0);
+}
+
+vec2 bt709_uv(vec3 srgb_avg) {
+    float u = (128.0 / 255.0) + (224.0 / 255.0) * dot(srgb_avg, vec3(-0.114572106, -0.385427894, 0.5));
+    float v = (128.0 / 255.0) + (224.0 / 255.0) * dot(srgb_avg, vec3(0.5, -0.454152908, -0.045847092));
+    return clamp(vec2(u, v), 16.0 / 255.0, 240.0 / 255.0);
+}
+
+vec3 sample_eye_bilinear(bool is_right, vec2 uv, vec2 uv_lo, vec2 uv_hi, uint need_oetf) {
+    vec2 clamped = clamp(uv, uv_lo, uv_hi);
+    vec3 raw = is_right ? texture(tex_right, clamped).rgb : texture(tex_left, clamped).rgb;
+    return to_srgb(raw, need_oetf);
+}
+
+vec3 sample_eye_lanczos2(
+    bool is_right,
+    vec2 uv,
+    vec2 tex_dim,
+    vec2 uv_lo,
+    vec2 uv_hi,
+    uint need_oetf
+) {
+    vec2 p = uv * tex_dim - vec2(0.5);
+    vec2 f = fract(p);
+    vec2 base = floor(p);
+
+    float wx[4];
+    float wy[4];
+    float sum_x = 0.0;
+    float sum_y = 0.0;
+    for (int k = 0; k < 4; ++k) {
+        float tap = float(k - 1);
+        wx[k] = lanczos2_weight(tap - f.x);
+        wy[k] = lanczos2_weight(tap - f.y);
+        sum_x += wx[k];
+        sum_y += wy[k];
+    }
+    float inv_x = (sum_x > 1.0e-5) ? (1.0 / sum_x) : 1.0;
+    float inv_y = (sum_y > 1.0e-5) ? (1.0 / sum_y) : 1.0;
+    for (int k = 0; k < 4; ++k) {
+        wx[k] *= inv_x;
+        wy[k] *= inv_y;
+    }
+
+    vec3 acc = vec3(0.0);
+    for (int jy = 0; jy < 4; ++jy) {
+        vec3 row = vec3(0.0);
+        float cy = clamp((base.y + float(jy - 1) + 0.5) / tex_dim.y, uv_lo.y, uv_hi.y);
+        for (int ix = 0; ix < 4; ++ix) {
+            float cx = clamp((base.x + float(ix - 1) + 0.5) / tex_dim.x, uv_lo.x, uv_hi.x);
+            vec3 raw = is_right
+                ? texture(tex_right, vec2(cx, cy)).rgb
+                : texture(tex_left, vec2(cx, cy)).rgb;
+            row += raw * wx[ix];
+        }
+        acc += row * wy[jy];
+    }
+    return to_srgb(clamp(acc, 0.0, 1.0), need_oetf);
+}
+
+#include "sgsr1_edge_direction.glsl"
+
+vec3 sample_eye_filtered(
+    bool is_right,
+    vec2 src_uv,
+    vec2 tex_dim,
+    vec2 uv_lo,
+    vec2 uv_hi,
+    uint need_oetf
+) {
+    if (pc.filter_mode == 4u && tex_dim.x >= 4.0 && tex_dim.y >= 4.0) {
+        return sample_eye_sgsr(is_right, src_uv, tex_dim, uv_lo, uv_hi, need_oetf);
+    }
+    if (pc.filter_mode == 0u || pc.filter_mode == 4u || pc.sharpness <= 0.001) {
+        if ((pc.filter_mode == 2u || pc.filter_mode == 3u) && tex_dim.x >= 4.0 && tex_dim.y >= 4.0) {
+            return sample_eye_lanczos2(is_right, src_uv, tex_dim, uv_lo, uv_hi, need_oetf);
+        }
+        return sample_eye_bilinear(is_right, src_uv, uv_lo, uv_hi, need_oetf);
+    }
+
+    vec3 c = (pc.filter_mode >= 2u && tex_dim.x >= 4.0 && tex_dim.y >= 4.0)
+        ? sample_eye_lanczos2(is_right, src_uv, tex_dim, uv_lo, uv_hi, need_oetf)
+        : sample_eye_bilinear(is_right, src_uv, uv_lo, uv_hi, need_oetf);
+
+    vec2 texel = vec2(1.0) / tex_dim;
+    vec3 n = sample_eye_bilinear(is_right, src_uv + vec2(0.0, -texel.y), uv_lo, uv_hi, need_oetf);
+    vec3 s = sample_eye_bilinear(is_right, src_uv + vec2(0.0,  texel.y), uv_lo, uv_hi, need_oetf);
+    vec3 w = sample_eye_bilinear(is_right, src_uv + vec2(-texel.x, 0.0), uv_lo, uv_hi, need_oetf);
+    vec3 e = sample_eye_bilinear(is_right, src_uv + vec2( texel.x, 0.0), uv_lo, uv_hi, need_oetf);
+
+    float lc = luma_approx(c);
+    float ln = luma_approx(n);
+    float ls = luma_approx(s);
+    float lw = luma_approx(w);
+    float le = luma_approx(e);
+
+    float min_l = min(lc, min(min(ln, ls), min(lw, le)));
+    float max_l = max(lc, max(max(ln, ls), max(lw, le)));
+    float dist = min(min_l, 1.0 - max_l);
+    float amp = sqrt(clamp(dist / max(max_l, 1.0e-5), 0.0, 1.0));
+    float sharp = (pc.filter_mode >= 3u)
+        ? clamp(pc.sharpness * 1.15, 0.0, 1.0)
+        : clamp(pc.sharpness, 0.0, 1.0);
+    float peak = -1.0 / (8.0 - 3.0 * sharp);
+    float weight = amp * peak;
+
+    vec3 min_c = min(c, min(min(n, s), min(w, e)));
+    vec3 max_c = max(c, max(max(n, s), max(w, e)));
+    vec3 sharpened = ((n + s + w + e) * weight + c) / (1.0 + 4.0 * weight);
+    return clamp(sharpened, min_c, max_c);
+}
+
+vec3 rotate_quat(vec4 q, vec3 v) {
+    vec3 u = q.xyz;
+    return 2.0 * dot(u, v) * u
+         + (q.w * q.w - dot(u, u)) * v
+         + 2.0 * q.w * cross(u, v);
+}
+
+vec4 sample_extra(uint slot, vec2 uv, uint need_oetf) {
+    vec4 raw = vec4(0.0);
+    if (slot == 0u) raw = texture(extra_textures[0], uv);
+    else if (slot == 1u) raw = texture(extra_textures[1], uv);
+    else if (slot == 2u) raw = texture(extra_textures[2], uv);
+    else if (slot == 3u) raw = texture(extra_textures[3], uv);
+    else if (slot == 4u) raw = texture(extra_textures[4], uv);
+    else if (slot == 5u) raw = texture(extra_textures[5], uv);
+    else if (slot == 6u) raw = texture(extra_textures[6], uv);
+    else if (slot == 7u) raw = texture(extra_textures[7], uv);
+    else if (slot == 8u) raw = texture(extra_textures[8], uv);
+    else if (slot == 9u) raw = texture(extra_textures[9], uv);
+    return vec4(to_srgb(raw.rgb, need_oetf), clamp(raw.a, 0.0, 1.0));
+}
+
+// Desktop mode / in-VR desktop overlay: the hardware cursor plane (premultiplied
+// alpha, as KMS blends it by default) over the scanout buffer, in source UV space.
+vec3 composite_cursor(vec3 rgb, vec2 src_uv) {
+    vec2 size = max(pc.cursor_rect.zw - pc.cursor_rect.xy, vec2(1.0e-6));
+    vec2 rel = (src_uv - pc.cursor_rect.xy) / size;
+    if (any(lessThan(rel, vec2(0.0))) || any(greaterThanEqual(rel, vec2(1.0)))) {
+        return rgb;
+    }
+    vec4 c = sample_extra(pc.cursor_enabled - 1u, rel, pc.cursor_linear);
+    return clamp(rgb * (1.0 - c.a) + c.rgb, 0.0, 1.0);
+}
+
+vec3 sample_skybox(vec3 dir, bool is_right) {
+    uint count = ubo.mode_counts.y;
+    if (count == 0u) {
+        return vec3(0.0);
+    }
+    if (count <= 2u) {
+        uint slot = (is_right && count == 2u) ? 1u : 0u;
+        float theta = atan(dir.x, -dir.z);
+        float phi = acos(clamp(dir.y, -1.0, 1.0));
+        vec2 uv = vec2(theta / (2.0 * PI) + 0.5, phi / PI);
+        uint oetf = (ubo.mode_counts.w >> slot) & 1u;
+        return sample_extra(slot, uv, oetf).rgb;
+    }
+    // 6-face cubemap order: +X, -X, +Y, -Y, +Z, -Z
+    vec3 ad = abs(dir);
+    uint face = 0u;
+    vec2 sc = vec2(0.0);
+    float ma = 1.0;
+    if (ad.x >= ad.y && ad.x >= ad.z) {
+        ma = ad.x;
+        if (dir.x >= 0.0) { face = 0u; sc = vec2(-dir.z, -dir.y); }
+        else              { face = 1u; sc = vec2( dir.z, -dir.y); }
+    } else if (ad.y >= ad.x && ad.y >= ad.z) {
+        ma = ad.y;
+        if (dir.y >= 0.0) { face = 2u; sc = vec2(dir.x,  dir.z); }
+        else              { face = 3u; sc = vec2(dir.x, -dir.z); }
+    } else {
+        ma = ad.z;
+        if (dir.z >= 0.0) { face = 4u; sc = vec2( dir.x, -dir.y); }
+        else              { face = 5u; sc = vec2(-dir.x, -dir.y); }
+    }
+    vec2 uv = 0.5 * (sc / max(ma, 1.0e-5) + 1.0);
+    uint oetf = (ubo.mode_counts.w >> face) & 1u;
+    return sample_extra(face, uv, oetf).rgb;
+}
+
+vec3 apply_grid(vec3 base_rgb, vec3 ray_origin, vec3 ray_dir, float grid_alpha) {
+    if (grid_alpha <= 0.001 || abs(ray_dir.y) <= 1.0e-4) {
+        return base_rgb;
+    }
+    float t = -ray_origin.y / ray_dir.y;
+    if (t <= 0.05 || t > 40.0) {
+        return base_rgb;
+    }
+    vec2 floor_xz = ray_origin.xz + t * ray_dir.xz;
+    vec2 cell = abs(fract(floor_xz - 0.5) - 0.5);
+    float line = 1.0 - smoothstep(0.015, 0.045, min(cell.x, cell.y));
+    float dist_fade = exp(-t * 0.10);
+    vec3 grid_col = vec3(0.10, 0.42, 0.72) * line * dist_fade;
+    return mix(base_rgb, grid_col, clamp(grid_alpha, 0.0, 1.0) * 0.85 * dist_fade);
+}
+
+vec3 composite_overlays(vec3 rgb, vec3 ray_origin, vec3 ray_dir) {
+    uint count = min(ubo.mode_counts.z, 4u);
+    for (uint i = 0u; i < count; ++i) {
+        GpuOverlayQuad ov = ubo.overlays[i];
+        if (ov.center.w < 0.5) {
+            continue;
+        }
+        float denom = dot(ray_dir, ov.normal.xyz);
+        if (ov.u_axis.w >= 0.5) {
+            // Opaque desktop overlay: cull back faces (front +Z normal faces the viewer).
+            if (denom >= -1.0e-5) {
+                continue;
+            }
+        } else if (abs(denom) <= 1.0e-5) {
+            continue;
+        }
+        float t = dot(ov.center.xyz - ray_origin, ov.normal.xyz) / denom;
+        if (t <= 0.02 || t > 100.0) {
+            continue;
+        }
+        vec3 delta = (ray_origin + t * ray_dir) - ov.center.xyz;
+        float lu = dot(delta, ov.u_axis.xyz);
+        float lv = dot(delta, ov.v_axis.xyz);
+        if (abs(lu) <= 1.0 && abs(lv) <= 1.0) {
+            vec2 quad_uv = vec2(0.5 + 0.5 * lu, 0.5 - 0.5 * lv);
+            vec2 sample_uv = mix(ov.uv_bounds.xy, ov.uv_bounds.zw, quad_uv);
+            uint oetf = (ov.normal.w >= 0.5) ? 1u : 0u;
+            vec4 texel = sample_extra(6u + i, sample_uv, oetf);
+            vec3 color = texel.rgb;
+            if (ov.v_axis.w >= 0.5 && pc.cursor_enabled != 0u) {
+                color = composite_cursor(color, sample_uv);
+            }
+            float alpha = (ov.u_axis.w >= 0.5)
+                ? clamp(ov.color_rgba.a, 0.0, 1.0)
+                : clamp(texel.a * ov.color_rgba.a, 0.0, 1.0);
+            vec3 tinted = color * clamp(ov.color_rgba.rgb, 0.0, 1.0);
+            rgb = mix(rgb, tinted, alpha);
+        }
+    }
+    return rgb;
+}
+
+void main() {
+    uvec2 chroma = gl_GlobalInvocationID.xy;
+    if (chroma.x >= pc.stream_size.x / 2u || chroma.y >= pc.stream_size.y / 2u) {
+        return;
+    }
+
+    uint eye_width = pc.stream_size.x / 2u;
+    uint half_eye_w = eye_width / 2u;
+    bool is_right = chroma.x >= half_eye_w;
+    vec4 bounds = is_right ? pc.bounds_right : pc.bounds_left;
+    uint need_oetf = is_right ? pc.right_linear : pc.left_linear;
+    vec2 tex_dim = max(vec2(is_right ? pc.right_tex_size : pc.left_tex_size), vec2(1.0));
+    vec2 half_texel = vec2(0.5) / tex_dim;
+    vec2 uv_lo = min(bounds.xy, bounds.zw) + half_texel;
+    vec2 uv_hi = max(max(bounds.xy, bounds.zw) - half_texel, uv_lo);
+
+    uint eye_x_base = chroma.x * 2u - (is_right ? eye_width : 0u);
+    vec2 eye_dim = vec2(float(eye_width), float(pc.stream_size.y));
+
+    bool fast_scene_only = (ubo.mode_counts == uvec4(1u, 0u, 0u, 0u))
+                        && (ubo.scene_fade.a <= 0.0001)
+                        && (ubo.grid_params.x <= 0.0001);
+
+    vec4 fov = is_right ? ubo.right_fov : ubo.left_fov;
+    vec3 eye_local_offset = vec3(is_right ? ubo.hmd_pos_ipd.w : -ubo.hmd_pos_ipd.w, 0.0, 0.0);
+    vec3 ray_origin = ubo.hmd_pos_ipd.xyz + rotate_quat(ubo.hmd_quat, eye_local_offset);
+
+    vec3 rgb_sum = vec3(0.0);
+    for (uint dy = 0u; dy < 2u; ++dy) {
+        for (uint dx = 0u; dx < 2u; ++dx) {
+            uvec2 out_xy = uvec2(chroma.x * 2u + dx, chroma.y * 2u + dy);
+            vec2 local_uv = (vec2(float(eye_x_base + dx) + 0.5, float(out_xy.y) + 0.5)) / eye_dim;
+
+            vec3 srgb;
+            if (fast_scene_only) {
+                vec2 src_uv = mix(bounds.xy, bounds.zw, local_uv);
+                srgb = sample_eye_filtered(is_right, src_uv, tex_dim, uv_lo, uv_hi, need_oetf);
+                if (pc.cursor_enabled != 0u) {
+                    srgb = composite_cursor(srgb, src_uv);
+                }
+            } else {
+                float tan_x = mix(fov.x, fov.y, local_uv.x);
+                float tan_y = mix(fov.z, fov.w, local_uv.y);
+                vec3 ray_dir = normalize(rotate_quat(ubo.hmd_quat, normalize(vec3(tan_x, tan_y, -1.0))));
+
+                if (ubo.mode_counts.x != 0u) {
+                    vec2 src_uv = mix(bounds.xy, bounds.zw, local_uv);
+                    srgb = sample_eye_filtered(is_right, src_uv, tex_dim, uv_lo, uv_hi, need_oetf);
+                } else {
+                    srgb = sample_skybox(ray_dir, is_right);
+                    srgb = mix(srgb, clamp(ubo.bg_fade.rgb, 0.0, 1.0), clamp(ubo.bg_fade.a, 0.0, 1.0));
+                }
+
+                srgb = apply_grid(srgb, ray_origin, ray_dir, ubo.grid_params.x);
+                if (ubo.scene_fade.a > 0.0001) {
+                    srgb = mix(srgb, clamp(ubo.scene_fade.rgb, 0.0, 1.0), clamp(ubo.scene_fade.a, 0.0, 1.0));
+                }
+                if (ubo.mode_counts.z > 0u) {
+                    srgb = composite_overlays(srgb, ray_origin, ray_dir);
+                }
+            }
+
+            rgb_sum += srgb;
+            imageStore(out_y, ivec2(out_xy), vec4(bt709_y(srgb), 0.0, 0.0, 0.0));
+        }
+    }
+
+    vec2 uv_val = bt709_uv(rgb_sum * 0.25);
+    imageStore(out_uv, ivec2(chroma), vec4(uv_val, 0.0, 0.0));
+}

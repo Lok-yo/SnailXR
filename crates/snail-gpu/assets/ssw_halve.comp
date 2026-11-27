@@ -1,0 +1,36 @@
+#version 450
+// SSW input stage (plan PR-5): halves the side-by-side luma of the stream
+// (the Y plane of the composited NV12 surface) per eye with a 2x2 box,
+// exactly like `snail_server::halve_sbs_luma`, into the level-0 slots of
+// `ssw_motion.comp` (one pixel per uint).
+//
+// Compile: tools/compile_ssw_shaders.sh
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, r8) uniform readonly image2D sbs_luma;
+layout(std430, set = 0, binding = 1) buffer Pix { uint pix[]; };
+
+layout(push_constant) uniform Push {
+    uint eye_in_width;  // width of one eye in the SBS image
+    uint out_width;
+    uint out_height;
+    uint eyes;
+    uint offset0;       // level-0 slot of eye 0
+    uint offset1;       // level-0 slot of eye 1
+} pc;
+
+uint luma_at(int x, int y) {
+    return uint(floor(imageLoad(sbs_luma, ivec2(x, y)).r * 255.0 + 0.5));
+}
+
+void main() {
+    uvec3 id = gl_GlobalInvocationID;
+    if (id.x >= pc.out_width || id.y >= pc.out_height || id.z >= pc.eyes) {
+        return;
+    }
+    int sx = int(id.z * pc.eye_in_width + 2u * id.x);
+    int sy = int(2u * id.y);
+    uint sum = luma_at(sx, sy) + luma_at(sx + 1, sy) + luma_at(sx, sy + 1) + luma_at(sx + 1, sy + 1);
+    uint offset = id.z == 0u ? pc.offset0 : pc.offset1;
+    pix[offset + id.y * pc.out_width + id.x] = (sum + 2u) / 4u;
+}

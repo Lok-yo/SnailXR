@@ -1,0 +1,35 @@
+[package]
+name = "snail-quest"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Android composition root for the SnailXR Quest client."
+readme = "README.md"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+# Exporting Android's native entry point is an unsafe attribute. The platform
+# integration documents the symbol invariant at its definition.
+unsafe_code = "allow"
+
+[dependencies]
+snail-audio = { path = "../../crates/snail-audio" }
+snail-core = { path = "../../crates/snail-core" }
+snail-codec = { path = "../../crates/snail-codec" }
+snail-protocol = { path = "../../crates/snail-protocol" }
+snail-ssw = { path = "../../crates/snail-ssw" }
+snail-openxr-client = { path = "../../crates/snail-openxr-client" }
+snail-telemetry = { path = "../../crates/snail-telemetry" }
+snail-timing = { path = "../../crates/snail-timing" }
+snail-ui = { path = "../../crates/snail-ui" }
+log = "0.4"
+snail-transport = { path = "../../crates/snail-transport" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6.1", default-features = false, features = ["native-activity"] }
+android_logger = "0.15"
+ndk-sys = { version = "0.6", features = ["media"] }
+# Same crate ndk-sys builds on; typed JNI calls for the headset battery.
+jni-sys = "0.3"

@@ -1,0 +1,46 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D decoded_image;
+
+layout(set = 0, binding = 1, std430) buffer SampleOutput {
+    uvec4 rgba_bits;
+} output_sample;
+
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D converted_image;
+
+layout(push_constant) uniform SourceExtent {
+    uvec2 extent;
+    uint srgb_to_linear;
+} source;
+
+float srgb_channel_to_linear(float c) {
+    c = clamp(c, 0.0, 1.0);
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+void main() {
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    uvec2 output_extent = uvec2(imageSize(converted_image));
+    if (any(greaterThanEqual(pixel, output_extent))) {
+        return;
+    }
+
+    vec2 uv = (vec2(pixel) + vec2(0.5)) / vec2(source.extent);
+    vec4 rgba = texture(decoded_image, uv);
+    vec4 out_rgba = rgba;
+    if (source.srgb_to_linear != 0u) {
+        out_rgba.r = srgb_channel_to_linear(rgba.r);
+        out_rgba.g = srgb_channel_to_linear(rgba.g);
+        out_rgba.b = srgb_channel_to_linear(rgba.b);
+    }
+    imageStore(converted_image, ivec2(pixel), out_rgba);
+
+    if (all(equal(pixel, output_extent / 2))) {
+        output_sample.rgba_bits = floatBitsToUint(rgba);
+    }
+}

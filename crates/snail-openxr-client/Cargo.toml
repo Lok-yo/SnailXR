@@ -1,0 +1,31 @@
+[package]
+name = "snail-openxr-client"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Quest-facing OpenXR presentation integration for SnailXR."
+readme = "README.md"
+
+[lints.rust]
+# Vulkan and dynamic-loader bindings require unsafe calls at this integration
+# boundary. Every unsafe block in this package documents its safety invariant.
+unsafe_code = "allow"
+
+[dependencies]
+snail-core = { path = "../snail-core" }
+# Dependency-free (ADR-0009): the «Gota» layer shader and its CPU reference.
+snail-ui = { path = "../snail-ui" }
+# Dependency-free (RFC-0007): motion fields and the SSW warp CPU reference.
+snail-ssw = { path = "../snail-ssw" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6.1", default-features = false, features = ["native-activity"] }
+ash = { version = "0.38.0", default-features = false, features = ["loaded", "std"] }
+libc = "0.2"
+log = "0.4"
+openxr = { version = "0.21.1", default-features = false, features = ["loaded"] }
+
+# The «Gota» layer pipeline also runs on the PC in a test, against the CPU
+# reference of snail-ui (skipped when the host has no Vulkan).
+[target.'cfg(not(target_os = "android"))'.dev-dependencies]
+ash = { version = "0.38.0", default-features = false, features = ["loaded", "std"] }

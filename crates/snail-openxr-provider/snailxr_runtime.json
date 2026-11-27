@@ -1,0 +1,9 @@
+{
+  "file_format_version": "1.0.0",
+  "runtime": {
+    "library_path": "../../target/debug/libsnail_openxr_provider.so",
+    "functions": {
+      "xrNegotiateLoaderRuntimeInterface": "xrNegotiateLoaderRuntimeInterface"
+    }
+  }
+}

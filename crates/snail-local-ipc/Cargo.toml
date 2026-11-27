@@ -1,0 +1,17 @@
+[package]
+name = "snail-local-ipc"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Bounded Linux-local pose IPC and host monotonic clock adapter for SnailXR."
+readme = "README.md"
+
+[dependencies]
+libc = "0.2"
+snail-core = { path = "../snail-core" }
+snail-protocol = { path = "../snail-protocol" }
+snail-runtime = { path = "../snail-runtime" }
+
+[lints.rust]
+# The Linux CLOCK_MONOTONIC FFI is isolated in one small, audited module.
+unsafe_code = "allow"

@@ -1,0 +1,16 @@
+[package]
+name = "snail-audio"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Bidirectional PCM16 audio jitter buffer, DSP, Linux PipeWire/PulseAudio virtual drivers (snailXR (Audio), snailXR (Microphone)), and Quest AAudio backend."
+readme = "README.md"
+
+[dependencies]
+libc = "0.2"
+snail-protocol = { path = "../snail-protocol" }
+
+[lints.rust]
+# Pure DSP and jitter modules forbid unsafe_code at module level; Linux libpulse-simple
+# and Android libaaudio dynamic FFI loaders isolate and document every unsafe block.
+unsafe_code = "allow"

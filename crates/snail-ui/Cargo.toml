@@ -1,0 +1,13 @@
+[package]
+name = "snail-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Dependency-free CPU UI toolkit for the SnailXR in-headset menu: raster, TrueType text, widgets and EN/ES strings."
+readme = "README.md"
+
+# Deliberately no dependencies (ADR-0009): the APK gains no third-party code.
+[dependencies]
+
+[lints]
+workspace = true

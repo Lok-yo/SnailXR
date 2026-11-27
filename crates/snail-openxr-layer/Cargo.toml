@@ -1,0 +1,20 @@
+[package]
+name = "snail-openxr-layer"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Explicit OpenXR API layer entry point for SnailXR PC streaming integration."
+readme = "README.md"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+openxr-sys = "0.13.1"
+libc = "0.2"
+snail-core = { path = "../snail-core" }
+snail-local-ipc = { path = "../snail-local-ipc" }
+
+[lints.rust]
+# OpenXR's loader ABI is C and requires audited raw pointer/function-pointer handling.
+unsafe_code = "allow"

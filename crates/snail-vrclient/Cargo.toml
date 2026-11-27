@@ -1,0 +1,20 @@
+[package]
+name = "snail-vrclient"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Native Linux OpenVR vrclient.so runtime for SnailXR without OpenXR or Monado translation."
+
+[lib]
+name = "snail_vrclient"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ash = "0.38.0"
+libc = "0.2"
+snail-core = { path = "../snail-core" }
+snail-local-ipc = { path = "../snail-local-ipc" }
+snail-runtime = { path = "../snail-runtime" }
+
+[lints.rust]
+unsafe_code = "allow"

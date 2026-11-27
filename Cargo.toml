@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/snail-audio",
+    "crates/snail-clip",
+    "crates/snail-core",
+    "crates/snail-codec",
+    "crates/snail-openxr-client",
+    "crates/snail-openxr-layer",
+    "crates/snail-openxr-provider",
+    "crates/snail-gpu",
+    "crates/snail-local-ipc",
+    "crates/snail-protocol",
+    "crates/snail-timing",
+    "crates/snail-telemetry",
+    "crates/snail-runtime",
+    "crates/snail-transport",
+    "crates/snail-ui",
+    "crates/snail-ssw",
+    "crates/snail-vrclient",
+    "apps/snail-capture",
+    "apps/snail-server",
+    "apps/snail-quest",
+    "labs/network-lab",
+    "labs/pose-ipc-lab",
+    "labs/pcvr-lab",
+    "labs/openvr-abi-lab",
+    "labs/timing-lab",
+    "labs/ssw-lab",
+    "labs/headset-sim",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

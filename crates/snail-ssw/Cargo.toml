@@ -1,0 +1,13 @@
+[package]
+name = "snail-ssw"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Dependency-free core of SnailXR Synchronous SpaceWarp: motion field, wire codec, synthesis rules, pacing ladder and CPU reference estimator/warp."
+readme = "README.md"
+
+# Deliberately no dependencies (ADR-0011): this crate ships in the APK and the server.
+[dependencies]
+
+[lints]
+workspace = true

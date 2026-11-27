@@ -1,0 +1,12 @@
+[package]
+name = "snail-clip"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Streamers clip replay buffer (RAM ring of whole keyframe intervals plus audio) and an own MP4/QuickTime muxer for H.264 and HEVC, with an optional ffmpeg remux."
+readme = "README.md"
+
+[dependencies]
+
+[lints]
+workspace = true

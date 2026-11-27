@@ -1,0 +1,21 @@
+[package]
+name = "snail-openxr-provider"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Experimental standalone SnailXR OpenXR provider for controlled Linux host sessions."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+openxr-sys = "0.13.1"
+ash = "0.38.0"
+libc = "0.2"
+snail-core = { path = "../snail-core" }
+snail-runtime = { path = "../snail-runtime" }
+snail-local-ipc = { path = "../snail-local-ipc" }
+snail-gpu = { path = "../snail-gpu" }
+
+[lints.rust]
+unsafe_code = "allow"

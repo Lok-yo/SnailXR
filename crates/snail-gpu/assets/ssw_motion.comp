@@ -1,0 +1,481 @@
+#version 450
+// SSW motion estimator (plan PR-5): the Vulkan compute form of
+// `snail_ssw::estimate` with `Scan::Parallel`. One dispatch per stage, both
+// eyes at once (gl_GlobalInvocationID.z = eye). Every stage mirrors a CPU
+// function of crates/snail-ssw/src/estimate.rs; keep them in step.
+//
+// Planes are stored one pixel per uint (value 0..255) in `pix`, row-major,
+// at the offsets given in `Params`. Vectors are ivec2 in quarter pixels of
+// level 0 (`qpel`), in slots of `blocks` per eye.
+//
+// Compile: tools/compile_ssw_shaders.sh (committed .spv, like the others).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct EyeParams {
+    vec4 tan_lrud;    // tan_left, tan_right, tan_up, tan_down
+    vec4 m0;          // rows of the current→previous view rotation
+    vec4 m1;
+    vec4 m2;
+    uvec4 cur_off;    // current frame, levels 0..3 (level 0 = raw slot)
+    uvec4 warp_off;   // pre-warped previous frame, levels 0..3
+    uvec4 raw;        // x: previous raw level 0, y: valid mask, z: sums offset, w: 0
+};
+
+layout(std430, set = 0, binding = 0) buffer Pix { uint pix[]; };
+layout(std430, set = 0, binding = 1) buffer Vecs { ivec2 vecs[]; };
+// Per block: [confidence, residual bits, texture bits].
+layout(std430, set = 0, binding = 2) buffer Blocks { uint blk[]; };
+layout(std430, set = 0, binding = 3) buffer Sums { uint sums[]; };
+layout(std430, set = 0, binding = 4) buffer Params {
+    uvec4 lw;         // level widths 0..3
+    uvec4 lh;         // level heights 0..3
+    uvec4 grid;       // grid_w, grid_h, block (level-0 px), levels
+    uvec4 misc;       // min_window, coarse radius, zero_border, blocks per eye
+    vec4 pen;         // penalty_predicted, penalty_update, flat_stddev, max_invalid_fraction
+    vec4 conf;        // residual bounds for confidence 3, 2, 1
+    EyeParams eye[2];
+} params;
+
+layout(push_constant) uniform Push {
+    uint mode;        // see MODE_*
+    uint level;
+    uint pass_index;
+    uint src;         // vector slot read
+    uint dst;         // vector slot written
+    uint coarse;      // vector slot of the coarser level
+    uint temporal;    // vector slot of the temporal candidate, 0xffffffff = none
+    uint eyes;
+} pc;
+
+const uint MODE_PREWARP = 0u;
+const uint MODE_DOWNSAMPLE = 1u;
+const uint MODE_ROWSUM = 2u;
+const uint MODE_EXHAUSTIVE = 3u;
+const uint MODE_PASS = 4u;
+const uint MODE_REFINE = 5u;
+const uint MODE_CONFIDENCE = 6u;
+const uint MODE_MEDIAN = 7u;
+const uint NONE = 0xffffffffu;
+
+// snail_ssw::UPDATES
+ivec2 update_offset(uint index) {
+    switch (index & 15u) {
+        case 0u: return ivec2(0, 4);
+        case 1u: return ivec2(0, -4);
+        case 2u: return ivec2(4, 0);
+        case 3u: return ivec2(-4, 0);
+        case 4u: return ivec2(0, 8);
+        case 5u: return ivec2(0, -8);
+        case 6u: return ivec2(12, 0);
+        case 7u: return ivec2(-12, 0);
+        case 8u: return ivec2(1, 0);
+        case 9u: return ivec2(-1, 0);
+        case 10u: return ivec2(0, 1);
+        case 11u: return ivec2(0, -1);
+        case 12u: return ivec2(2, 0);
+        case 13u: return ivec2(-2, 0);
+        case 14u: return ivec2(0, 2);
+        default: return ivec2(0, -2);
+    }
+}
+
+// snail_ssw::parallel_update (the table index; % 16 == & 15)
+ivec2 parallel_update(uint pass_index, uint level, uint block, uint k) {
+    return update_offset(pass_index * 7u + level * 3u + 5u * (3u * block + k));
+}
+
+// Plane::sample: bilinear, pixel centers at i + 0.5, clamped to the edge.
+float sample_plane(uint off, uint w, uint h, float x, float y) {
+    float fx = clamp(x - 0.5, 0.0, float(w - 1u));
+    float fy = clamp(y - 0.5, 0.0, float(h - 1u));
+    uint x0 = uint(floor(fx));
+    uint y0 = uint(floor(fy));
+    uint x1 = min(x0 + 1u, w - 1u);
+    uint y1 = min(y0 + 1u, h - 1u);
+    float tx = fx - float(x0);
+    float ty = fy - float(y0);
+    float a = float(pix[off + y0 * w + x0]);
+    float b = float(pix[off + y0 * w + x1]);
+    float c = float(pix[off + y1 * w + x0]);
+    float d = float(pix[off + y1 * w + x1]);
+    float top = a + (b - a) * tx;
+    float bottom = c + (d - c) * tx;
+    return top + (bottom - top) * ty;
+}
+
+// estimate::window. Returns (x0, y0, x1, y1); empty when x0 >= x1 or y0 >= y1.
+uvec4 block_window(uint level, uint bx, uint by, uint w, uint h, uint min_window) {
+    uint side = max(params.grid.z >> level, 1u);
+    uint grow = min_window > side ? min_window - side : 0u;
+    uint half_grow = grow / 2u;
+    uint x0 = bx * side > half_grow ? bx * side - half_grow : 0u;
+    uint y0 = by * side > half_grow ? by * side - half_grow : 0u;
+    uint x1 = min(bx * side + side + grow - half_grow, w);
+    uint y1 = min(by * side + side + grow - half_grow, h);
+    return uvec4(x0, y0, x1, y1);
+}
+
+bool window_empty(uvec4 win) {
+    return win.x >= win.z || win.y >= win.w;
+}
+
+// estimate::cost: mean |cur − prev displaced by −v|, v in pixels of the level.
+float block_cost(uint cur_off, uint prev_off, uint w, uint h, uvec4 win, vec2 v) {
+    float sum = 0.0;
+    for (uint y = win.y; y < win.w; y++) {
+        for (uint x = win.x; x < win.z; x++) {
+            float p = sample_plane(prev_off, w, h, float(x) + 0.5 - v.x, float(y) + 0.5 - v.y);
+            sum += abs(float(pix[cur_off + y * w + x]) - p);
+        }
+    }
+    return sum / float((win.z - win.x) * (win.w - win.y));
+}
+
+vec2 qpel_at_level(ivec2 v, uint level) {
+    float d = 4.0 * float(1u << level);
+    return vec2(float(v.x) / d, float(v.y) / d);
+}
+
+uint slot_index(uint slot, uint e, uint block) {
+    return (slot * 2u + e) * params.misc.w + block;
+}
+
+void prewarp(uint x, uint y, uint e) {
+    uint w = params.lw.x;
+    uint h = params.lh.x;
+    if (x >= w || y >= h) {
+        return;
+    }
+    EyeParams ep = params.eye[e];
+    float u = (float(x) + 0.5) / float(w);
+    float v = (float(y) + 0.5) / float(h);
+    vec3 r = vec3(
+        ep.tan_lrud.x + u * (ep.tan_lrud.y - ep.tan_lrud.x),
+        ep.tan_lrud.z - v * (ep.tan_lrud.z - ep.tan_lrud.w),
+        -1.0);
+    vec3 d = vec3(
+        ep.m0.x * r.x + ep.m0.y * r.y + ep.m0.z * r.z,
+        ep.m1.x * r.x + ep.m1.y * r.y + ep.m1.z * r.z,
+        ep.m2.x * r.x + ep.m2.y * r.y + ep.m2.z * r.z);
+    uint index = y * w + x;
+    uint value = pix[ep.cur_off.x + index];
+    uint valid = 0u;
+    if (d.z <= -0.000001) {
+        float tx = d.x / -d.z;
+        float ty = d.y / -d.z;
+        float px = (tx - ep.tan_lrud.x) / (ep.tan_lrud.y - ep.tan_lrud.x) * float(w);
+        float py = (ep.tan_lrud.z - ty) / (ep.tan_lrud.z - ep.tan_lrud.w) * float(h);
+        if (px >= 0.0 && py >= 0.0 && px <= float(w) && py <= float(h)) {
+            valid = 1u;
+            value = uint(floor(sample_plane(ep.raw.x, w, h, px, py) + 0.5));
+        }
+    }
+    pix[ep.warp_off.x + index] = value;
+    pix[ep.raw.y + index] = valid;
+}
+
+uint downsample_at(uint off, uint w, uint h, uint x, uint y) {
+    uint x0 = min(2u * x, w - 1u);
+    uint x1 = min(2u * x + 1u, w - 1u);
+    uint y0 = min(2u * y, h - 1u);
+    uint y1 = min(2u * y + 1u, h - 1u);
+    uint sum = pix[off + y0 * w + x0] + pix[off + y0 * w + x1]
+        + pix[off + y1 * w + x0] + pix[off + y1 * w + x1];
+    return (sum + 2u) / 4u;
+}
+
+void downsample(uint x, uint y, uint e) {
+    uint l = pc.level; // destination level, >= 1
+    uint w = params.lw[l];
+    uint h = params.lh[l];
+    if (x >= w || y >= h) {
+        return;
+    }
+    EyeParams ep = params.eye[e];
+    uint sw = params.lw[l - 1u];
+    uint sh = params.lh[l - 1u];
+    pix[ep.cur_off[l] + y * w + x] = downsample_at(ep.cur_off[l - 1u], sw, sh, x, y);
+    pix[ep.warp_off[l] + y * w + x] = downsample_at(ep.warp_off[l - 1u], sw, sh, x, y);
+}
+
+void rowsum(uint y, uint e) {
+    uint w = params.lw.x;
+    uint h = params.lh.x;
+    if (y >= h) {
+        return;
+    }
+    EyeParams ep = params.eye[e];
+    uint cur = 0u;
+    uint warp = 0u;
+    for (uint x = 0u; x < w; x++) {
+        cur += pix[ep.cur_off.x + y * w + x];
+        warp += pix[ep.warp_off.x + y * w + x];
+    }
+    sums[ep.raw.z + y] = cur;
+    sums[ep.raw.z + h + y] = warp;
+}
+
+void exhaustive(uint bx, uint by, uint e) {
+    uint level = pc.level;
+    uint w = params.lw[level];
+    uint h = params.lh[level];
+    EyeParams ep = params.eye[e];
+    uint i = by * params.grid.x + bx;
+    uvec4 win = block_window(level, bx, by, w, h, params.misc.x);
+    if (window_empty(win)) {
+        vecs[slot_index(pc.dst, e, i)] = ivec2(0);
+        return;
+    }
+    int r = int(params.misc.y);
+    int unit = 4 * int(1u << level);
+    ivec2 best = ivec2(0);
+    float best_cost = block_cost(ep.cur_off[level], ep.warp_off[level], w, h, win, vec2(0.0));
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            float c = block_cost(ep.cur_off[level], ep.warp_off[level], w, h, win,
+                vec2(float(dx), float(dy)));
+            if (c < best_cost) {
+                best = ivec2(dx * unit, dy * unit);
+                best_cost = c;
+            }
+        }
+    }
+    vecs[slot_index(pc.dst, e, i)] = best;
+}
+
+void try_candidate(inout ivec2 best, inout float best_cost, ivec2 v, float penalty,
+                   uint level, uint e, uvec4 win) {
+    uint w = params.lw[level];
+    uint h = params.lh[level];
+    EyeParams ep = params.eye[e];
+    float c = block_cost(ep.cur_off[level], ep.warp_off[level], w, h, win, qpel_at_level(v, level))
+        + penalty;
+    if (c < best_cost) {
+        best = v;
+        best_cost = c;
+    }
+}
+
+void recursive_pass(uint bx, uint by, uint e) {
+    uint level = pc.level;
+    uint gw = params.grid.x;
+    uint gh = params.grid.y;
+    uint i = by * gw + bx;
+    ivec2 own = vecs[slot_index(pc.src, e, i)];
+    uvec4 win = block_window(level, bx, by, params.lw[level], params.lh[level], params.misc.x);
+    if (window_empty(win)) {
+        vecs[slot_index(pc.dst, e, i)] = own;
+        return;
+    }
+    bool forward = (pc.pass_index & 1u) == 0u;
+    int scale = int(1u << level);
+    float pen_predicted = params.pen.x;
+    float pen_update = params.pen.y;
+    ivec2 best = own;
+    float best_cost = 3.0e38;
+    try_candidate(best, best_cost, ivec2(0), 0.0, level, e, win);
+    try_candidate(best, best_cost, own, 0.0, level, e, win);
+    ivec2 u = parallel_update(pc.pass_index, level, i, 2u);
+    try_candidate(best, best_cost, own + u * scale, pen_update, level, e, win);
+    // Horizontal (k = 0) then vertical (k = 1) predecessor of this pass.
+    for (uint k = 0u; k < 2u; k++) {
+        int nx = int(bx);
+        int ny = int(by);
+        if (k == 0u) {
+            nx += forward ? -1 : 1;
+        } else {
+            ny += forward ? -1 : 1;
+        }
+        if (nx < 0 || ny < 0 || nx >= int(gw) || ny >= int(gh)) {
+            continue;
+        }
+        ivec2 s = vecs[slot_index(pc.src, e, uint(ny) * gw + uint(nx))];
+        try_candidate(best, best_cost, s, 0.0, level, e, win);
+        ivec2 su = parallel_update(pc.pass_index, level, i, k);
+        try_candidate(best, best_cost, s + su * scale, pen_update, level, e, win);
+    }
+    try_candidate(best, best_cost, vecs[slot_index(pc.coarse, e, i)], pen_predicted, level, e, win);
+    int cx = int(bx) + (forward ? 1 : -1);
+    int cy = int(by) + (forward ? 1 : -1);
+    if (cx >= 0 && cy >= 0 && cx < int(gw) && cy < int(gh)) {
+        ivec2 c = vecs[slot_index(pc.coarse, e, uint(cy) * gw + uint(cx))];
+        try_candidate(best, best_cost, c, pen_predicted, level, e, win);
+    }
+    if (pc.temporal != NONE) {
+        try_candidate(best, best_cost, vecs[slot_index(pc.temporal, e, i)], pen_predicted, level, e,
+            win);
+    }
+    vecs[slot_index(pc.dst, e, i)] = best;
+}
+
+void refine(uint bx, uint by, uint e) {
+    uint i = by * params.grid.x + bx;
+    ivec2 own = vecs[slot_index(pc.src, e, i)];
+    uint w = params.lw.x;
+    uint h = params.lh.x;
+    EyeParams ep = params.eye[e];
+    uvec4 win = block_window(0u, bx, by, w, h, params.misc.x);
+    if (window_empty(win)) {
+        vecs[slot_index(pc.dst, e, i)] = own;
+        return;
+    }
+    ivec2 best = own;
+    float best_cost = block_cost(ep.cur_off.x, ep.warp_off.x, w, h, win, qpel_at_level(own, 0u));
+    for (int step = 2; step >= 1; step--) {
+        ivec2 center = best;
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                if (dx == 0 && dy == 0) {
+                    continue;
+                }
+                ivec2 v = center + ivec2(dx * step, dy * step);
+                float c = block_cost(ep.cur_off.x, ep.warp_off.x, w, h, win, qpel_at_level(v, 0u));
+                if (c < best_cost) {
+                    best = v;
+                    best_cost = c;
+                }
+            }
+        }
+    }
+    vecs[slot_index(pc.dst, e, i)] = best;
+}
+
+void confidence(uint bx, uint by, uint e) {
+    uint gw = params.grid.x;
+    uint gh = params.grid.y;
+    uint i = by * gw + bx;
+    uint out_index = (e * params.misc.w + i) * 3u;
+    uint w = params.lw.x;
+    uint h = params.lh.x;
+    EyeParams ep = params.eye[e];
+    uvec4 win = block_window(0u, bx, by, w, h, 1u);
+    if (window_empty(win)) {
+        blk[out_index] = 0u;
+        blk[out_index + 1u] = floatBitsToUint(0.0);
+        blk[out_index + 2u] = floatBitsToUint(0.0);
+        return;
+    }
+    ivec2 v = vecs[slot_index(pc.src, e, i)];
+    float residual = block_cost(ep.cur_off.x, ep.warp_off.x, w, h, win, qpel_at_level(v, 0u));
+    uint invalid_count = 0u;
+    float s = 0.0;
+    float s2 = 0.0;
+    for (uint y = win.y; y < win.w; y++) {
+        for (uint x = win.x; x < win.z; x++) {
+            if (pix[ep.raw.y + y * w + x] == 0u) {
+                invalid_count += 1u;
+            }
+            float p = float(pix[ep.cur_off.x + y * w + x]);
+            s += p;
+            s2 += p * p;
+        }
+    }
+    float n = float((win.z - win.x) * (win.w - win.y));
+    float invalid = float(invalid_count) / n;
+    uint c = 0u;
+    if (residual <= params.conf.x) {
+        c = 3u;
+    } else if (residual <= params.conf.y) {
+        c = 2u;
+    } else if (residual <= params.conf.z) {
+        c = 1u;
+    }
+    float m = s / n;
+    float texture_sd = sqrt(max(s2 / n - m * m, 0.0));
+    if (c > 1u && texture_sd < params.pen.z) {
+        c = 1u;
+    }
+    if (invalid > params.pen.w) {
+        c = 0u;
+    }
+    if (params.misc.z != 0u && (bx == 0u || by == 0u || bx + 1u == gw || by + 1u == gh)) {
+        c = 0u;
+    }
+    blk[out_index] = c;
+    blk[out_index + 1u] = floatBitsToUint(residual);
+    blk[out_index + 2u] = floatBitsToUint(texture_sd);
+}
+
+void median(uint bx, uint by, uint e) {
+    uint gw = params.grid.x;
+    uint gh = params.grid.y;
+    uint i = by * gw + bx;
+    ivec2 own = vecs[slot_index(pc.src, e, i)];
+    if (blk[(e * params.misc.w + i) * 3u] == 0u) {
+        vecs[slot_index(pc.dst, e, i)] = own;
+        return;
+    }
+    ivec2 best = own;
+    int best_sum = 0x7fffffff;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            int ax = int(bx) + dx;
+            int ay = int(by) + dy;
+            if (ax < 0 || ay < 0 || ax >= int(gw) || ay >= int(gh)) {
+                continue;
+            }
+            uint a = uint(ay) * gw + uint(ax);
+            if (blk[(e * params.misc.w + a) * 3u] == 0u) {
+                continue;
+            }
+            ivec2 va = vecs[slot_index(pc.src, e, a)];
+            int sum = 0;
+            for (int ey = -1; ey <= 1; ey++) {
+                for (int ex = -1; ex <= 1; ex++) {
+                    int qx = int(bx) + ex;
+                    int qy = int(by) + ey;
+                    if (qx < 0 || qy < 0 || qx >= int(gw) || qy >= int(gh)) {
+                        continue;
+                    }
+                    uint b = uint(qy) * gw + uint(qx);
+                    if (blk[(e * params.misc.w + b) * 3u] == 0u) {
+                        continue;
+                    }
+                    ivec2 vb = vecs[slot_index(pc.src, e, b)];
+                    sum += abs(va.x - vb.x) + abs(va.y - vb.y);
+                }
+            }
+            if (sum < best_sum) {
+                best = va;
+                best_sum = sum;
+            }
+        }
+    }
+    vecs[slot_index(pc.dst, e, i)] = best;
+}
+
+void main() {
+    uvec3 id = gl_GlobalInvocationID;
+    uint e = id.z;
+    if (e >= pc.eyes) {
+        return;
+    }
+    if (pc.mode == MODE_PREWARP) {
+        prewarp(id.x, id.y, e);
+        return;
+    }
+    if (pc.mode == MODE_DOWNSAMPLE) {
+        downsample(id.x, id.y, e);
+        return;
+    }
+    if (pc.mode == MODE_ROWSUM) {
+        if (id.x == 0u) {
+            rowsum(id.y, e);
+        }
+        return;
+    }
+    if (id.x >= params.grid.x || id.y >= params.grid.y) {
+        return;
+    }
+    if (pc.mode == MODE_EXHAUSTIVE) {
+        exhaustive(id.x, id.y, e);
+    } else if (pc.mode == MODE_PASS) {
+        recursive_pass(id.x, id.y, e);
+    } else if (pc.mode == MODE_REFINE) {
+        refine(id.x, id.y, e);
+    } else if (pc.mode == MODE_CONFIDENCE) {
+        confidence(id.x, id.y, e);
+    } else if (pc.mode == MODE_MEDIAN) {
+        median(id.x, id.y, e);
+    }
+}

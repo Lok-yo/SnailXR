@@ -1,0 +1,24 @@
+[package]
+name = "snail-server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "SnailXR PC composition root for bounded tracking and synthetic-video milestones."
+readme = "README.md"
+
+[dependencies]
+snail-audio = { path = "../../crates/snail-audio" }
+snail-clip = { path = "../../crates/snail-clip" }
+snail-codec = { path = "../../crates/snail-codec" }
+snail-core = { path = "../../crates/snail-core" }
+snail-gpu = { path = "../../crates/snail-gpu" }
+snail-local-ipc = { path = "../../crates/snail-local-ipc" }
+snail-protocol = { path = "../../crates/snail-protocol" }
+snail-runtime = { path = "../../crates/snail-runtime" }
+snail-ssw = { path = "../../crates/snail-ssw" }
+snail-telemetry = { path = "../../crates/snail-telemetry" }
+snail-timing = { path = "../../crates/snail-timing" }
+snail-transport = { path = "../../crates/snail-transport" }
+
+[lints]
+workspace = true

@@ -1,0 +1,10 @@
+{
+  "file_format_version": "1.0.0",
+  "api_layer": {
+    "name": "XR_APILAYER_SNAILXR_stream",
+    "library_path": "../../target/debug/libsnail_openxr_layer.so",
+    "api_version": "1.0",
+    "implementation_version": "1",
+    "description": "SnailXR OpenXR PC streaming interception layer"
+  }
+}

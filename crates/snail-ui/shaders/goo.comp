@@ -1,0 +1,381 @@
+// «Gota» layer of the Rocío menu (plan BUBBLE_MENU_ROCIO_PLAN.md, BUB-5).
+//
+// Mirror of the CPU reference in crates/snail-ui/src/canvas/goo.rs
+// (`Canvas::goo`) and goo_scene.rs (`Canvas::goo_scene`): the same formulas
+// in the same order. Byte math (rounding, premultiplied source-over) is done
+// with integers like on the CPU. Keep both sides in step; the GPU test in
+// snail-openxr-client compares them pixel by pixel.
+//
+// Recompile with tools/compile_goo_shader.sh.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Specialization constant 0: the pipeline that draws appearance waves. The
+// usual pipeline is built with it false, so the second style and the wave
+// front are compiled out and cost nothing (the Adreno of the Quest keeps
+// registers for them otherwise).
+layout(constant_id = 0) const bool WAVE = false;
+
+struct Shape {
+    vec4 a; // (kind, p0, p1, p2)
+    vec4 b; // (p3, p4, p5, 0)
+};
+
+struct Sprite {
+    vec4 dest;   // (cx, cy, width, height)
+    vec4 source; // atlas (x, y, w, h)
+    vec4 squash; // (axis.x, axis.y, stretch, opacity)
+    vec4 box;    // (x0, y0, x1, y1)
+};
+
+layout(std140, set = 0, binding = 0) uniform Goo {
+    uvec4 counts;   // (shapes, sprites, wave, 0)
+    vec4 field;     // (smoothness, rim_width, rim_strength, glare_strength)
+    vec4 shading;   // (core_opacity, light.x, light.y, edge_band)
+    vec4 body_line; // body gradient (x0, y0) -> (x1, y1); also the field bounds
+    vec4 body[3];   // bytes as floats
+    vec4 rim[3];
+    vec4 glare;
+    Shape shapes[16];
+    Sprite sprites[16];
+    // Appearance wave (counts.z == 1): the next style inside a growing
+    // circle, laid out like the current one above.
+    vec4 wave;          // (center.x, center.y, radius, softness)
+    vec4 next_field;    // (0, rim_width, rim_strength, glare_strength)
+    vec4 next_shading;  // (core_opacity, light.x, light.y, edge_band)
+    vec4 next_body[3];
+    vec4 next_rim[3];
+    vec4 next_glare;
+} goo;
+
+layout(set = 0, binding = 1) uniform sampler2D atlas;
+layout(set = 0, binding = 2, rgba8) uniform writeonly image2D target;
+
+layout(push_constant) uniform Target {
+    uvec4 extent; // (width, height, bgra, 0)
+} pc;
+
+const float TAU = 6.28318530717958647692;
+const float FAR = 3.0e38;
+
+float len2(float x, float y) {
+    return sqrt(x * x + y * y);
+}
+
+float shape_distance(uint index, vec2 p) {
+    Shape s = goo.shapes[index];
+    uint kind = uint(s.a.x);
+    if (kind == 0u) {
+        return len2(p.x - s.a.y, p.y - s.a.z) - s.a.w;
+    }
+    if (kind == 1u) {
+        float along = s.a.w;
+        float across = s.b.x;
+        float dx = p.x - s.a.y;
+        float dy = p.y - s.a.z;
+        if (along <= 1e-6 || across <= 1e-6) {
+            return len2(dx, dy);
+        }
+        float ax = s.b.y;
+        float ay = s.b.z;
+        float local_x = dx * ax + dy * ay;
+        float local_y = dy * ax - dx * ay;
+        float k0 = len2(local_x / along, local_y / across);
+        float k1 = len2(local_x / (along * along), local_y / (across * across));
+        if (k1 < 1e-9) {
+            return -min(along, across);
+        }
+        return k0 * (k0 - 1.0) / k1;
+    }
+    float radius = s.b.y;
+    float qx = abs(p.x - s.a.y) - (s.a.w - radius);
+    float qy = abs(p.y - s.a.z) - (s.b.x - radius);
+    return len2(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - radius;
+}
+
+float smooth_min(float a, float b, float k) {
+    if (k <= 0.0) {
+        return min(a, b);
+    }
+    float h = max(k - abs(a - b), 0.0) / k;
+    return min(a, b) - h * h * k * 0.25;
+}
+
+float field_distance(vec2 p) {
+    uint count = min(goo.counts.x, 16u);
+    if (count == 0u) {
+        return FAR;
+    }
+    float d = shape_distance(0u, p);
+    for (uint i = 1u; i < count; i++) {
+        d = smooth_min(d, shape_distance(i, p), goo.field.x);
+    }
+    return d;
+}
+
+float extra_bulge_pad(uint count, float k) {
+    if (count <= 2u || k <= 0.0) {
+        return 0.0;
+    }
+    float factor = 0.0;
+    for (uint i = 1u; i < count; i++) {
+        float rem = 1.0 - factor;
+        factor += rem * rem * 0.25;
+    }
+    return max(factor - 0.25, 0.0) * k;
+}
+
+vec2 field_normal(vec2 p) {
+    float gx = field_distance(p + vec2(1.0, 0.0)) - field_distance(p - vec2(1.0, 0.0));
+    float gy = field_distance(p + vec2(0.0, 1.0)) - field_distance(p - vec2(0.0, 1.0));
+    float l = len2(gx, gy);
+    if (l < 1e-6) {
+        return vec2(0.0);
+    }
+    return vec2(gx / l, gy / l);
+}
+
+// Gradient stops of the current style, or of the wave's next one.
+vec4 body_stop(bool next, int i) {
+    return next ? goo.next_body[i] : goo.body[i];
+}
+
+vec4 rim_stop(bool next, int i) {
+    return next ? goo.next_rim[i] : goo.rim[i];
+}
+
+// lerp_color: straight interpolation rounded to bytes.
+vec4 lerp_bytes(vec4 a, vec4 b, float t) {
+    t = clamp(t, 0.0, 1.0);
+    return floor(a + (b - a) * t + 0.5);
+}
+
+// Gradient::sample with stops (0, 0.5, 1).
+vec4 body_color(bool next, vec2 p) {
+    vec2 from = goo.body_line.xy;
+    vec2 to = goo.body_line.zw;
+    float ex = to.x - from.x;
+    float ey = to.y - from.y;
+    float length_sq = ex * ex + ey * ey;
+    float t = length_sq > 0.0 ? ((p.x - from.x) * ex + (p.y - from.y) * ey) / length_sq : 0.0;
+    t = clamp(t, 0.0, 1.0);
+    if (t <= 0.0) {
+        return body_stop(next, 0);
+    }
+    if (t <= 0.5) {
+        return lerp_bytes(body_stop(next, 0), body_stop(next, 1), t / 0.5);
+    }
+    if (t <= 1.0) {
+        return lerp_bytes(body_stop(next, 1), body_stop(next, 2), (t - 0.5) / 0.5);
+    }
+    return body_stop(next, 2);
+}
+
+// Angular rim gradient: stops rim0, rim1, rim2, rim0 at 0, 1/3, 2/3, 1.
+vec4 rim_color(bool next, float t) {
+    const float third = 1.0 / 3.0;
+    const float two_thirds = 2.0 / 3.0;
+    t = clamp(t, 0.0, 1.0);
+    if (t <= 0.0) {
+        return rim_stop(next, 0);
+    }
+    if (t <= third) {
+        return lerp_bytes(rim_stop(next, 0), rim_stop(next, 1), t / third);
+    }
+    if (t <= two_thirds) {
+        return lerp_bytes(rim_stop(next, 1), rim_stop(next, 2), (t - third) / (two_thirds - third));
+    }
+    return lerp_bytes(rim_stop(next, 2), rim_stop(next, 0), (t - two_thirds) / (1.0 - two_thirds));
+}
+
+float turns_clockwise_from_top(float dx, float dy) {
+    float angle = atan(dx, -dy) / TAU;
+    float wrapped = angle < 0.0 ? angle + 1.0 : angle;
+    return wrapped >= 1.0 ? 0.0 : wrapped;
+}
+
+uint mul255(uint a, uint b) {
+    uint product = a * b + 128u;
+    return (product + (product >> 8u)) >> 8u;
+}
+
+uint to_byte(float value) {
+    return uint(clamp(value, 0.0, 1.0) * 255.0 + 0.5);
+}
+
+void over(inout vec3 rgb, inout float alpha, vec4 color, float weight) {
+    weight = clamp(weight, 0.0, 1.0) * color.a / 255.0;
+    if (weight <= 0.0) {
+        return;
+    }
+    rgb += (color.rgb / 255.0 - rgb) * weight;
+    alpha += (1.0 - alpha) * weight;
+}
+
+// Shading::color: unpremultiplied liquid color of the current style (or
+// the wave's next one) at `p`, with the field normal computed at most once
+// per pixel and shared by both styles.
+uvec4 shade(bool next, vec2 p, float distance, inout bool has_normal, inout vec2 normal) {
+    vec4 field = next ? goo.next_field : goo.field;
+    vec4 shading = next ? goo.next_shading : goo.shading;
+    vec4 base = body_color(next, p);
+    vec3 rgb = base.rgb / 255.0;
+    float rim_width = field.y;
+    float edge = clamp(1.0 + distance / shading.w, 0.0, 1.0);
+    float core = shading.x;
+    float alpha = base.a / 255.0 * (core + (1.0 - core) * edge * edge);
+    if (edge > 0.0 && (field.z > 0.0 || field.w > 0.0)) {
+        if (!has_normal) {
+            normal = field_normal(p);
+            has_normal = true;
+        }
+        float rim_weight = clamp(1.0 + distance / rim_width, 0.0, 1.0);
+        if (rim_weight > 0.0 && field.z > 0.0 && (normal.x != 0.0 || normal.y != 0.0)) {
+            float turns = turns_clockwise_from_top(normal.x, normal.y);
+            over(rgb, alpha, rim_color(next, turns), rim_weight * rim_weight * field.z);
+        }
+        if (field.w > 0.0) {
+            float facing = normal.x * shading.y + normal.y * shading.z;
+            float peak = rim_width * 1.2;
+            float crescent = clamp(1.0 - abs(distance + peak) / peak, 0.0, 1.0);
+            if (facing > 0.0) {
+                float f2 = facing * facing;
+                over(rgb, alpha, next ? goo.next_glare : goo.glare,
+                    f2 * f2 * f2 * crescent * field.w);
+            } else if (facing < 0.0) {
+                float f2 = facing * facing;
+                over(rgb, alpha, rim_stop(next, 1),
+                    f2 * f2 * crescent * crescent * field.w * 0.35);
+            }
+        }
+    }
+    return uvec4(to_byte(rgb.r), to_byte(rgb.g), to_byte(rgb.b), to_byte(alpha));
+}
+
+// GooWave::weight: share of the next style, as a byte.
+uint wave_weight(vec2 p) {
+    float distance = len2(p.x - goo.wave.x, p.y - goo.wave.y);
+    float weight = (goo.wave.z - distance) / goo.wave.w + 0.5;
+    return to_byte(weight);
+}
+
+// Canvas::goo_wave for one pixel, blended over a transparent pixel.
+uvec4 liquid(vec2 p) {
+    uint count = min(goo.counts.x, 16u);
+    if (count == 0u) {
+        return uvec4(0u);
+    }
+    vec4 bounds = goo.body_line;
+    float pad = 1.0 + extra_bulge_pad(count, goo.field.x);
+    if (p.x < bounds.x - pad || p.y < bounds.y - pad || p.x > bounds.z + pad
+            || p.y > bounds.w + pad) {
+        return uvec4(0u);
+    }
+    float distance = field_distance(p);
+    float coverage = clamp(0.5 - distance, 0.0, 1.0);
+    if (coverage <= 0.0) {
+        return uvec4(0u);
+    }
+    bool has_normal = false;
+    vec2 normal = vec2(0.0);
+    uint weight = (WAVE && goo.counts.z != 0u) ? wave_weight(p) : 0u;
+    // Outside the front one style is shaded; on it both, mixed like the CPU.
+    uvec4 color = shade(weight == 255u, p, distance, has_normal, normal);
+    if (weight > 0u && weight < 255u) {
+        uvec4 new_color = shade(true, p, distance, has_normal, normal);
+        uint keep = 255u - weight;
+        color = min(uvec4(mul255(color.r, keep), mul255(color.g, keep),
+                    mul255(color.b, keep), mul255(color.a, keep))
+                + uvec4(mul255(new_color.r, weight), mul255(new_color.g, weight),
+                    mul255(new_color.b, weight), mul255(new_color.a, weight)),
+            uvec4(255u));
+    }
+    if (color.a == 0u) {
+        return uvec4(0u);
+    }
+    uint cover = uint(min(coverage, 1.0) * 255.0 + 0.5);
+    uint a = mul255(color.a, cover);
+    if (a == 0u) {
+        return uvec4(0u);
+    }
+    return uvec4(mul255(color.r, a), mul255(color.g, a), mul255(color.b, a), a);
+}
+
+vec4 fetch(ivec2 texel, ivec4 rect, ivec2 size) {
+    if (texel.x < rect.x || texel.y < rect.y || texel.x >= rect.z || texel.y >= rect.w) {
+        return vec4(0.0);
+    }
+    if (texel.x < 0 || texel.y < 0 || texel.x >= size.x || texel.y >= size.y) {
+        return vec4(0.0);
+    }
+    return floor(texelFetch(atlas, texel, 0) * 255.0 + 0.5);
+}
+
+// GooSprite::atlas_position + sample_bilinear.
+uvec4 sample_sprite(Sprite s, vec2 p, ivec2 size) {
+    float ax = s.squash.x;
+    float ay = s.squash.y;
+    float stretch = s.squash.z;
+    float dx = p.x - s.dest.x;
+    float dy = p.y - s.dest.y;
+    float along = (dx * ax + dy * ay) / stretch;
+    float across = (dy * ax - dx * ay) * stretch;
+    float lx = along * ax - across * ay;
+    float ly = along * ay + across * ax;
+    float u = s.source.x + (lx / s.dest.z + 0.5) * s.source.z;
+    float v = s.source.y + (ly / s.dest.w + 0.5) * s.source.w;
+
+    float tx = u - 0.5;
+    float ty = v - 0.5;
+    float fx = floor(tx);
+    float fy = floor(ty);
+    float wx = tx - fx;
+    float wy = ty - fy;
+    ivec2 i = ivec2(int(fx), int(fy));
+    ivec4 rect = ivec4(int(s.source.x), int(s.source.y), int(s.source.x + s.source.z),
+        int(s.source.y + s.source.w));
+    vec4 a = fetch(i, rect, size);
+    vec4 b = fetch(i + ivec2(1, 0), rect, size);
+    vec4 c = fetch(i + ivec2(0, 1), rect, size);
+    vec4 d = fetch(i + ivec2(1, 1), rect, size);
+    vec4 top = a + (b - a) * wx;
+    vec4 bottom = c + (d - c) * wx;
+    vec4 value = top + (bottom - top) * wy;
+    return uvec4(clamp(value, 0.0, 255.0) + 0.5);
+}
+
+void main() {
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (pixel.x >= pc.extent.x || pixel.y >= pc.extent.y) {
+        return;
+    }
+    vec2 p = vec2(pixel) + 0.5;
+    uvec4 color = liquid(p);
+    uint sprite_count = min(goo.counts.y, 16u);
+    if (sprite_count > 0u) {
+        ivec2 atlas_size = textureSize(atlas, 0);
+        for (uint i = 0u; i < sprite_count; i++) {
+            Sprite s = goo.sprites[i];
+            if (p.x < s.box.x - 1.0 || p.y < s.box.y - 1.0 || p.x > s.box.z + 1.0
+                    || p.y > s.box.w + 1.0) {
+                continue;
+            }
+            uint opacity = uint(clamp(s.squash.w, 0.0, 1.0) * 255.0 + 0.5);
+            if (opacity == 0u || s.dest.z <= 0.0 || s.dest.w <= 0.0 || s.squash.z <= 0.0) {
+                continue;
+            }
+            uvec4 texel = sample_sprite(s, p, atlas_size);
+            uvec4 source = uvec4(mul255(texel.r, opacity), mul255(texel.g, opacity),
+                mul255(texel.b, opacity), mul255(texel.a, opacity));
+            if (source.a == 0u) {
+                continue;
+            }
+            uint inverse = 255u - source.a;
+            color = min(source + uvec4(mul255(color.r, inverse), mul255(color.g, inverse),
+                mul255(color.b, inverse), mul255(color.a, inverse)), uvec4(255u));
+        }
+    }
+    vec4 stored = vec4(color) / 255.0;
+    imageStore(target, ivec2(pixel), pc.extent.z != 0u ? stored.bgra : stored);
+}

@@ -1,0 +1,104 @@
+plugins {
+    id "com.android.application"
+}
+
+android {
+    namespace "com.snailxr.quest.bootstrap"
+    compileSdk 34
+    ndkVersion "29.0.14206865"
+
+    defaultConfig {
+        applicationId "com.snailxr.quest.bootstrap"
+        minSdk 29
+        targetSdk 34
+        versionCode 41
+        versionName "0.1.0-cal5-continuity"
+        ndk {
+            abiFilters "arm64-v8a"
+        }
+    }
+
+    buildFeatures {
+        prefab true
+    }
+
+    buildTypes {
+        debug {
+            debuggable true
+        }
+        release {
+            minifyEnabled false
+        }
+    }
+
+    sourceSets {
+        main {
+            manifest.srcFile "src/main/AndroidManifest.xml"
+            res.srcDirs = ["src/main/res"]
+            jniLibs.srcDir layout.buildDirectory.dir("generated/snailxr-jni")
+        }
+    }
+
+    lint {
+        abortOnError true
+    }
+}
+
+dependencies {
+    // Dynamic loading keeps native OpenXR symbols out of portable Rust crates.
+    // 1.1.62 is a Khronos loader newer than Meta's minimum supported 1.0.34.
+    implementation "org.khronos.openxr:openxr_loader_for_android:1.1.62"
+}
+
+def repositoryRoot = rootProject.layout.projectDirectory.dir("../../..").asFile
+def rustTargetRoot = layout.buildDirectory.dir("rust-target")
+def generatedJniRoot = layout.buildDirectory.dir("generated/snailxr-jni/arm64-v8a")
+
+def registerRustBuild = { String variant, String cargoProfile ->
+    def capitalized = variant.capitalize()
+    def cargoTask = tasks.register("cargoBuild${capitalized}", Exec) {
+        group = "build"
+        description = "Builds the SnailXR Rust cdylib for ${variant}."
+        workingDir repositoryRoot
+
+        def ndkRoot = android.ndkDirectory
+        def toolchain = new File(ndkRoot, "toolchains/llvm/prebuilt/linux-x86_64/bin")
+        def clang = new File(toolchain, "aarch64-linux-android29-clang")
+        def clangxx = new File(toolchain, "aarch64-linux-android29-clang++")
+        def llvmAr = new File(toolchain, "llvm-ar")
+
+        environment "ANDROID_NDK_HOME", ndkRoot.absolutePath
+        environment "CARGO_TARGET_DIR", rustTargetRoot.get().asFile.absolutePath
+        environment "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", clang.absolutePath
+        environment "CC_aarch64_linux_android", clang.absolutePath
+        environment "CXX_aarch64_linux_android", clangxx.absolutePath
+        environment "AR_aarch64_linux_android", llvmAr.absolutePath
+
+        def arguments = ["cargo", "build", "-p", "snail-quest", "--target", "aarch64-linux-android"]
+        if (cargoProfile == "release") {
+            arguments.add("--release")
+        }
+        commandLine arguments
+    }
+
+    tasks.register("syncRust${capitalized}", Copy) {
+        dependsOn cargoTask
+        def profileDirectory = cargoProfile == "release" ? "release" : "debug"
+        from rustTargetRoot.map {
+            it.file("aarch64-linux-android/${profileDirectory}/libsnail_quest.so")
+        }
+        into generatedJniRoot
+    }
+}
+
+def debugCargoProfile = project.hasProperty("rustRelease") ? "release" : "debug"
+registerRustBuild("debug", debugCargoProfile)
+registerRustBuild("release", "release")
+
+tasks.configureEach { task ->
+    if (task.name == "mergeDebugJniLibFolders") {
+        task.dependsOn tasks.named("syncRustDebug")
+    } else if (task.name == "mergeReleaseJniLibFolders") {
+        task.dependsOn tasks.named("syncRustRelease")
+    }
+}

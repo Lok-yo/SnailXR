@@ -1,0 +1,26 @@
+[package]
+name = "pcvr-lab"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Host-only OpenXR ABI and local-pose prototype verification for SnailXR."
+readme = "README.md"
+
+[dependencies]
+libc = "0.2"
+openxr-sys = "0.13.1"
+ash = "0.38.0"
+snail-core = { path = "../../crates/snail-core" }
+snail-codec = { path = "../../crates/snail-codec" }
+snail-protocol = { path = "../../crates/snail-protocol" }
+snail-transport = { path = "../../crates/snail-transport" }
+snail-runtime = { path = "../../crates/snail-runtime" }
+snail-gpu = { path = "../../crates/snail-gpu" }
+snail-local-ipc = { path = "../../crates/snail-local-ipc" }
+snail-openxr-layer = { path = "../../crates/snail-openxr-layer" }
+snail-openxr-provider = { path = "../../crates/snail-openxr-provider" }
+snail-server = { path = "../../apps/snail-server" }
+
+[lints.rust]
+# The synthetic runtime implements the same C loader ABI as the production layer.
+unsafe_code = "allow"

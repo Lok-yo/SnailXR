@@ -1,0 +1,13 @@
+[package]
+name = "snail-runtime"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Runtime-independent PCVR integration boundary for SnailXR."
+readme = "README.md"
+
+[dependencies]
+snail-core = { path = "../snail-core" }
+
+[lints]
+workspace = true

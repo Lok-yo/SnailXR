@@ -1,0 +1,14 @@
+[package]
+name = "snail-telemetry"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "SnailXR metrics and trace observation boundary."
+readme = "README.md"
+
+[dependencies]
+snail-core = { path = "../snail-core" }
+
+[lints]
+workspace = true
+

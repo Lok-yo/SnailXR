@@ -1,0 +1,16 @@
+[package]
+name = "snail-transport"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "SnailXR message delivery and transport boundary."
+readme = "README.md"
+
+[dependencies]
+libc = "0.2"
+snail-core = { path = "../snail-core" }
+socket2 = { version = "0.5", features = ["all"] }
+
+[lints.rust]
+# Unix poll(2) call is isolated in one small module.
+unsafe_code = "allow"
